@@ -417,8 +417,15 @@ def GetCompletionWordAndTailDelete(item: dict<any>, matcher: number,
   if textEdit->has_key('newText') && textEditRange->has_key('start')
     var textEditStartCol =
       util.GetCharIdxWithoutCompChar(bufnr(), textEditRange.start)
-    if textEditStartCol != start_charcol
-      var offset = max([0, start_charcol - textEditStartCol - 1])
+    # textEditStartCol is 0-indexed, start_charcol is 1-indexed.
+    var prefixStartCol0 = start_charcol - 1
+    if textEditStartCol > prefixStartCol0
+      # textEdit starts after the keyword prefix (e.g. Zig's '@' is
+      # excluded from the edit range).  Prepend the skipped buffer text.
+      var skipped = getline('.')[prefixStartCol0 : textEditStartCol - 1]
+      word = skipped .. textEdit.newText
+    elseif textEditStartCol < prefixStartCol0
+      var offset = max([0, prefixStartCol0 - textEditStartCol])
       word = textEdit.newText[offset : ]
     else
       word = textEdit.newText
@@ -426,6 +433,72 @@ def GetCompletionWordAndTailDelete(item: dict<any>, matcher: number,
   endif
 
   return [word, tailDeleteChars]
+enddef
+
+# Extract the effective Range (insert or range) from a textEdit.
+def GetTextEditRange(textEdit: dict<any>): dict<any>
+  if textEdit->has_key('range') && textEdit.range->type() == v:t_dict
+    return textEdit.range
+  endif
+  if textEdit->has_key('insert') && textEdit.insert->type() == v:t_dict
+    return textEdit.insert
+  endif
+  return {}
+enddef
+
+# Adjust prefix for items whose textEdit starts after the keyword prefix
+# (e.g. Zig's '@' builtins: textEdit skips '@', filterText omits it).
+def AdjustPrefixForTextEdit(item: dict<any>, prefix: string,
+                            starttext: string,
+                            start_idx: number): string
+  if prefix->empty() || !item->has_key('textEdit')
+    return prefix
+  endif
+  var textEdit = item.textEdit
+  if textEdit->type() != v:t_dict
+    return prefix
+  endif
+
+  var teRange = GetTextEditRange(textEdit)
+  if teRange->empty() || !teRange->has_key('start')
+    return prefix
+  endif
+
+  var teStartChar = util.GetCharIdxWithoutCompChar(bufnr(), teRange.start)
+  var prefixStartChar = starttext->charidx(start_idx)
+  if teStartChar > prefixStartChar
+    return prefix->strcharpart(teStartChar - prefixStartChar)
+  endif
+  return prefix
+enddef
+
+# Same as AdjustPrefixForTextEdit but for the omni-completion path.
+def AdjustPrefixForOmni(cItem: dict<any>, prefix: string): string
+  if prefix->empty()
+    return prefix
+  endif
+  var ud = cItem->get('user_data', {})
+  if ud->type() != v:t_dict || !ud->has_key('textEdit')
+    return prefix
+  endif
+  var textEdit = ud.textEdit
+  if textEdit->type() != v:t_dict
+    return prefix
+  endif
+
+  var teRange = GetTextEditRange(textEdit)
+  if teRange->empty() || !teRange->has_key('start')
+    return prefix
+  endif
+
+  var teStartChar = util.GetCharIdxWithoutCompChar(bufnr(), teRange.start)
+  var keywordLine = getline('.')
+  var keywordStartChar = keywordLine->charidx(
+    col('.') - 1 - prefix->strlen())
+  if teStartChar > keywordStartChar
+    return prefix->strcharpart(teStartChar - keywordStartChar)
+  endif
+  return prefix
 enddef
 
 # Return true when item passes prefix filtering for the configured matcher.
@@ -470,7 +543,9 @@ def BuildCompletionMenuItem(item: dict<any>, lspserver: dict<any>,
     d.word = MakeValidWord(d.word)
   elseif shouldFilterByPrefix
     # Filter only for complete lists or when buffer completion is enabled.
-    if !CompletionItemPrefixMatched(item, d.word, prefix, matcher)
+    var filterPrefix = AdjustPrefixForTextEdit(item, prefix, starttext,
+                                               start_idx)
+    if !CompletionItemPrefixMatched(item, d.word, filterPrefix, matcher)
       return {}
     endif
   endif
@@ -936,7 +1011,10 @@ def g:LspOmniFunc(findstart: number, base: string): any
 	v.word->tolower()->stridx(prefix->tolower()) == 0)
     endif
 
-    return res->filter((i, v) => v.word->stridx(prefix) == 0)
+    return res->filter((i, v: dict<any>) => {
+      var fPrefix = AdjustPrefixForOmni(v, prefix)
+      return v.word->stridx(fPrefix) == 0
+    })
   endif
 enddef
 
